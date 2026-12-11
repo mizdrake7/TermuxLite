@@ -113,12 +113,13 @@ class TermuxLiteService : Service() {
         if (stopping) return
         val current = session
         if (current != null) {
+            current.updateTerminalSessionClient(SessionClient())
             if (tv.mTermSession !== current) {
-                current.updateTerminalSessionClient(SessionClient())
                 tv.attachSession(current)
                 TermThemes.apply(current, tv)
-                tv.onScreenUpdated()
             }
+            tv.onScreenUpdated()
+            (tv.parent as? TerminalScrollHost)?.syncScrollWithTerminal()
         } else if (AppState.bootstrap is BootstrapState.Ready) {
             createSession()
         }
@@ -477,14 +478,8 @@ class TermuxLiteService : Service() {
         override fun onTextChanged(changedSession: TerminalSession) {
             if (changedSession !== session) return
             val tv = terminalView ?: return
-            // Stock Termux snaps back to the live row on any output. Keep the
-            // user where they scrolled until they fling/drag back to bottom,
-            // while clamping out-of-range scroll offsets and keeping selection synced.
-            if (tv.topRow != 0 || tv.subRowOffsetPx > 0f) {
-                tv.onScreenUpdated(true)
-            } else {
-                tv.onScreenUpdated()
-            }
+            tv.onScreenUpdated()
+            (tv.parent as? TerminalScrollHost)?.syncScrollWithTerminal()
         }
 
         override fun onTitleChanged(changedSession: TerminalSession) {

@@ -25,7 +25,7 @@ object AppState {
     var extraKeys: Boolean by mutableStateOf(true)
     var keepScreenOn: Boolean by mutableStateOf(false)
     var volumeUpCtrlEnabled: Boolean by mutableStateOf(false)
-    var fontSize: Int by mutableIntStateOf(Prefs.DEFAULT_TEXT_SIZE)
+    var fontSize: Int by mutableIntStateOf(Prefs.defaultTextSize)
     var fontId: String by mutableStateOf(TermFonts.DEFAULT_ID)
     var settingsOpen: Boolean by mutableStateOf(false)
     var drawerOpen: Boolean by mutableStateOf(false)

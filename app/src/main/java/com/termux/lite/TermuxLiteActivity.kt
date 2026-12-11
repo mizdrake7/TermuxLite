@@ -359,7 +359,9 @@ class TermuxLiteActivity : ComponentActivity() {
 
     fun setFontSize(size: Int) {
         textSize = size
-        terminalView?.setTextSize(Prefs.textSize)
+        val tv = terminalView
+        tv?.setTextSize(Prefs.textSize)
+        (tv?.parent as? TerminalScrollHost)?.syncScrollWithTerminal()
         appliedFontSize = Prefs.textSize
     }
 
@@ -570,8 +572,6 @@ class TermuxLiteActivity : ComponentActivity() {
         const val ACTION_SETUP_STORAGE = "com.termux.lite.SETUP_STORAGE"
         const val PREFS_NAME = Prefs.NAME
         const val KEY_TEXT_SIZE = Prefs.KEY_TEXT_SIZE
-        const val DEFAULT_TEXT_SIZE = Prefs.DEFAULT_TEXT_SIZE
-        const val MIN_TEXT_SIZE = Prefs.MIN_TEXT_SIZE
         const val MAX_TEXT_SIZE = Prefs.MAX_TEXT_SIZE
     }
 }
@@ -582,13 +582,8 @@ private class LiteViewClient(
 ) : TerminalViewClient {
 
     override fun onScale(scale: Float): Float {
-        // Ignore small scale jitter from a one-finger scroll; only pinch.
-        if (scale < 0.8f || scale > 1.25f) {
-            val next = if (scale > 1f) {
-                (activity.textSize + 1).coerceAtMost(TermuxLiteActivity.MAX_TEXT_SIZE)
-            } else {
-                (activity.textSize - 1).coerceAtLeast(TermuxLiteActivity.MIN_TEXT_SIZE)
-            }
+        if (scale < FontSizing.PINCH_MIN_SCALE || scale > FontSizing.PINCH_MAX_SCALE) {
+            val next = Prefs.stepFontSize(activity.textSize, scale > 1.0f)
             activity.setFontSize(next)
             return 1.0f
         }
@@ -641,9 +636,9 @@ private class LiteViewClient(
             unicode == 'k'.code -> activity.handleExtra(ExtraAction.Keyboard)
             unicode == 'm'.code || unicode == ','.code -> AppState.settingsOpen = !AppState.settingsOpen
             unicode == '+'.code || shifted == '+'.code || unicode == '='.code ->
-                activity.setFontSize((activity.textSize + 1).coerceAtMost(TermuxLiteActivity.MAX_TEXT_SIZE))
+                activity.setFontSize(Prefs.stepFontSize(activity.textSize, true))
             unicode == '-'.code ->
-                activity.setFontSize((activity.textSize - 1).coerceAtLeast(TermuxLiteActivity.MIN_TEXT_SIZE))
+                activity.setFontSize(Prefs.stepFontSize(activity.textSize, false))
             unicode in '1'.code..'8'.code -> activity.service?.switchToSessionIndex(unicode - '1'.code)
             else -> return false
         }
@@ -857,6 +852,7 @@ fun TerminalScreen() {
             val tv = host.terminal
             if (activity.appliedFontSize != fontSize) {
                 tv.setTextSize(fontSize)
+                host.syncScrollWithTerminal()
                 activity.appliedFontSize = fontSize
             }
             if (activity.appliedFontId != fontId) {

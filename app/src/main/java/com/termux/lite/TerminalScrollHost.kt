@@ -58,7 +58,19 @@ class TerminalScrollHost(context: Context) : FrameLayout(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         abortFling()
-        if (terminal.topRow >= 0 || scrollOffsetY <= 0.01f) {
+        reconcileScrollAfterResize()
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (changed) {
+            reconcileScrollAfterResize()
+        }
+    }
+
+    /** Keeps smooth-scroll state synchronized when view layout changes. */
+    private fun reconcileScrollAfterResize() {
+        if ((terminal.topRow >= 0 && terminal.subRowOffsetPx <= 0.001f) || scrollOffsetY <= 0.01f) {
             scrollOffsetY = 0f
             terminal.resetScroll()
         } else {
@@ -68,16 +80,19 @@ class TerminalScrollHost(context: Context) : FrameLayout(context) {
         }
     }
 
-    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        super.onLayout(changed, left, top, right, bottom)
-        if (changed) {
-            if (terminal.topRow >= 0 || scrollOffsetY <= 0.01f) {
-                scrollOffsetY = 0f
-                terminal.resetScroll()
-            } else {
-                val maxScroll = maxTranscriptScroll()
-                scrollOffsetY = scrollOffsetY.coerceIn(0f, maxScroll)
-                applySmoothScrollOffset(scrollOffsetY, lineSpacing())
+    /**
+     * Synchronizes host scroll state after [TerminalView] updates or snaps to bottom,
+     * cancelling any stale history fling if the terminal jumped to the live bottom row.
+     */
+    fun syncScrollWithTerminal() {
+        if (terminal.topRow >= 0 && terminal.subRowOffsetPx <= 0.001f) {
+            scrollOffsetY = 0f
+            if (flingMode == FlingMode.History) abortFling()
+        } else {
+            val spacing = lineSpacing()
+            if (spacing > 0f) {
+                scrollOffsetY = (-terminal.topRow * spacing + terminal.subRowOffsetPx)
+                    .coerceIn(0f, maxTranscriptScroll())
             }
         }
     }
@@ -92,12 +107,7 @@ class TerminalScrollHost(context: Context) : FrameLayout(context) {
                 downY = ev.y
                 lastY = ev.y
                 remainder = 0f
-                val spacing = lineSpacing()
-                if (spacing > 0f && (terminal.topRow < 0 || terminal.subRowOffsetPx > 0f)) {
-                    scrollOffsetY = (-terminal.topRow * spacing + terminal.subRowOffsetPx).coerceIn(0f, maxTranscriptScroll())
-                } else if (terminal.topRow >= 0) {
-                    scrollOffsetY = 0f
-                }
+                syncScrollWithTerminal()
                 parent?.requestDisallowInterceptTouchEvent(true)
                 return false
             }

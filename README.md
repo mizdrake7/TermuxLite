@@ -21,8 +21,8 @@ Lightweight, drop-in `com.termux` terminal emulator (`arm64-v8a`) built with **J
 <!-- SLOC_START -->
 | Language | Files | Code (SLOC) | Comments | Blanks | Total Lines | % of Code |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Java** | 43 | 8,491 | 1,798 | 1,369 | 11,658 | 57.4% |
-| **Kotlin** | 35 | 5,009 | 145 | 456 | 5,610 | 33.9% |
+| **Java** | 43 | 8,493 | 1,798 | 1,369 | 11,660 | 57.0% |
+| **Kotlin** | 36 | 5,114 | 163 | 481 | 5,758 | 34.3% |
 | **Rust** | 4 | 500 | 5 | 70 | 575 | 3.4% |
 | **Python** | 2 | 238 | 12 | 39 | 289 | 1.6% |
 | **C/C++** | 1 | 188 | 6 | 24 | 218 | 1.3% |
@@ -32,7 +32,7 @@ Lightweight, drop-in `com.termux` terminal emulator (`arm64-v8a`) built with **J
 | **Properties** | 2 | 20 | 0 | 2 | 22 | 0.1% |
 | **Proguard** | 1 | 19 | 0 | 3 | 22 | 0.1% |
 | **TOML** | 1 | 18 | 0 | 3 | 21 | 0.1% |
-| **Total** | **102** | **14,781** | **1,980** | **2,007** | **18,768** | **100%** |
+| **Total** | **103** | **14,888** | **1,998** | **2,032** | **18,918** | **100%** |
 <!-- SLOC_END -->
 
 ---

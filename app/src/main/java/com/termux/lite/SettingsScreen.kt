@@ -31,6 +31,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 
 private val CardShape = RoundedCornerShape(6.dp)
 private val SwatchDotShape = RoundedCornerShape(2.dp)
@@ -95,13 +96,14 @@ fun SettingsScreen(
             LabeledValue(theme, "Font", TermFonts.byId(fontId).label)
             FontGrid(theme = theme, currentId = fontId, onFont = onFont)
             Spacer(modifier = Modifier.height(12.dp))
-            LabeledValue(theme, "Font size", "${fontSize}sp")
+            val sliderRange = Prefs.minTextSize.toFloat()..Prefs.maxTextSize.toFloat()
+            LabeledValue(theme, "Font size", "${fontSize}px")
             ThemedSlider(
                 theme = theme,
-                value = fontSize.toFloat(),
-                range = Prefs.MIN_TEXT_SIZE.toFloat()..Prefs.MAX_TEXT_SIZE.toFloat(),
-                steps = Prefs.MAX_TEXT_SIZE - Prefs.MIN_TEXT_SIZE - 1,
-                onChange = { onFontSize(it.toInt()) }
+                value = fontSize.toFloat().coerceIn(sliderRange),
+                range = sliderRange,
+                steps = 0,
+                onChange = { onFontSize(it.roundToInt()) }
             )
             ToggleRow(theme, "Extra keys", extraKeys, onExtraKeys)
             ToggleRow(theme, "Keep screen on", keepScreenOn, onKeepScreenOn)

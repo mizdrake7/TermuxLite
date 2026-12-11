@@ -503,7 +503,7 @@ public class TerminalView extends View {
             }
         }
 
-        if (!skipScrolling && mTopRow != 0) {
+        if (!skipScrolling && (mTopRow != 0 || mSubRowOffsetPx != 0f)) {
             // Scroll down if not already there.
             if (mTopRow < -3) {
                 // Awaken scroll bars only if scrolling a noticeable amount
