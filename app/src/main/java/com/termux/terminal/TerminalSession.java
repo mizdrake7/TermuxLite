@@ -185,11 +185,10 @@ public final class TerminalSession extends TerminalOutput {
         if (mShellPid > 0 && count > 0) mTerminalToProcessIOQueue.write(data, offset, count);
     }
 
-    /** Write the Unicode code point to the terminal encoded in UTF-8. */
+    /** Write the Unicode code point to the terminal encoded in UTF-8, replacing invalid code points. */
     public void writeCodePoint(boolean prependEscape, int codePoint) {
-        if (codePoint > 1114111 || (codePoint >= 0xD800 && codePoint <= 0xDFFF)) {
-            // 1114111 (= 2**16 + 1024**2 - 1) is the highest code point, [0xD800,0xDFFF] is the surrogate range.
-            throw new IllegalArgumentException("Invalid code point: " + codePoint);
+        if (codePoint < 0 || codePoint > 1114111 || (codePoint >= 0xD800 && codePoint <= 0xDFFF)) {
+            codePoint = TerminalEmulator.UNICODE_REPLACEMENT_CHAR;
         }
 
         int bufferPosition = 0;
@@ -295,6 +294,11 @@ public final class TerminalSession extends TerminalOutput {
         mClient.onColorsChanged(this);
     }
 
+    @Override
+    public void onTerminalNotification(String title, String body) {
+        mClient.onTerminalNotification(this, title, body);
+    }
+
     public int getPid() {
         return mShellPid;
     }
@@ -376,8 +380,11 @@ public final class TerminalSession extends TerminalOutput {
 
             if (msg.what == MSG_PROCESS_EXITED) {
                 removeMessages(MSG_SYNC_OUTPUT_TIMEOUT);
-                if (mEmulator != null && mEmulator.isSynchronizedOutputActive()) {
-                    mEmulator.doDecSetOrReset(false, 2026);
+                if (mEmulator != null) {
+                    if (mEmulator.isSynchronizedOutputActive()) {
+                        mEmulator.doDecSetOrReset(false, 2026);
+                    }
+                    mEmulator.resetKeyboardFlags();
                 }
                 int exitCode = (Integer) msg.obj;
                 cleanupResources(exitCode);

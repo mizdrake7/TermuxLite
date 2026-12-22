@@ -42,13 +42,17 @@ public final class TerminalRow {
     /** The text filling this terminal row. */
     public char[] mText;
     /** The number of java chars used in {@link #mText}. */
-    private short mSpaceUsed;
+    private int mSpaceUsed;
     /** If this row has been line wrapped due to text output at the end of line. */
     boolean mLineWrap;
     /** The style bits of each cell in the row. See {@link TextStyle}. */
     final long[] mStyle;
     /** If this row might contain chars with width != 1, used for deactivating fast path */
     boolean mHasNonOneWidthOrSurrogateChars;
+    /** OSC 133 shell integration marks bitmask ({@code TerminalBuffer.PROMPT_MARK_*}). */
+    byte mPromptMarks;
+    /** Column offsets (16 bits each) for each active mark bit in {@link #mPromptMarks}. */
+    private long mPromptMarkColumns;
 
     /** Construct a blank row (containing only whitespace, ' ') with a specified style. */
     public TerminalRow(int columns, long style) {
@@ -146,8 +150,21 @@ public final class TerminalRow {
     public void clear(long style) {
         Arrays.fill(mText, ' ');
         Arrays.fill(mStyle, style);
-        mSpaceUsed = (short) mColumns;
+        mSpaceUsed = mColumns;
         mHasNonOneWidthOrSurrogateChars = false;
+        mPromptMarks = 0;
+    }
+
+    void setPromptMark(int mark, int column) {
+        if (Integer.bitCount(mark) != 1 || (mark & TerminalBuffer.PROMPT_MARK_ALL) == 0) return;
+        int shift = Integer.numberOfTrailingZeros(mark) * 16;
+        long value = Math.max(0, Math.min(column, mColumns));
+        mPromptMarks |= (byte) mark;
+        mPromptMarkColumns = (mPromptMarkColumns & ~(0xFFFFL << shift)) | (value << shift);
+    }
+
+    int getPromptMarkColumn(int mark) {
+        return (int) ((mPromptMarkColumns >>> (Integer.numberOfTrailingZeros(mark) * 16)) & 0xFFFF);
     }
 
     // https://github.com/steven676/Android-Terminal-Emulator/commit/9a47042620bec87617f0b4f5d50568535668fe26
@@ -258,7 +275,7 @@ public final class TerminalRow {
                 throw new IllegalArgumentException("Cannot put wide character in last column");
             } else if (columnToSet == mColumns - 2) {
                 // Truncate the line to the second part of this wide char:
-                mSpaceUsed = (short) newNextColumnIndex;
+                mSpaceUsed = newNextColumnIndex;
             } else {
                 // Overwrite the contents of the next column, which mean we actually remove java characters. Due to the
                 // check at the beginning of this method we know that we are not overwriting a wide char.

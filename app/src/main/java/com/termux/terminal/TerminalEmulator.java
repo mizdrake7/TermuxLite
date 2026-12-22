@@ -2,6 +2,8 @@ package com.termux.terminal;
 
 import android.util.Base64;
 
+import androidx.annotation.NonNull;
+
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
@@ -32,9 +34,14 @@ public final class TerminalEmulator {
     private static final boolean LOG_ESCAPE_SEQUENCES = false;
 
     public static final int MOUSE_LEFT_BUTTON = 0;
+    public static final int MOUSE_MIDDLE_BUTTON = 1;
+    public static final int MOUSE_RIGHT_BUTTON = 2;
+    public static final int MOUSE_BUTTON_MOVED_FLAG = 32;
 
     /** Mouse moving while having left mouse button pressed. */
-    public static final int MOUSE_LEFT_BUTTON_MOVED = 32;
+    public static final int MOUSE_LEFT_BUTTON_MOVED = MOUSE_LEFT_BUTTON | MOUSE_BUTTON_MOVED_FLAG;
+    public static final int MOUSE_MIDDLE_BUTTON_MOVED = MOUSE_MIDDLE_BUTTON | MOUSE_BUTTON_MOVED_FLAG;
+    public static final int MOUSE_RIGHT_BUTTON_MOVED = MOUSE_RIGHT_BUTTON | MOUSE_BUTTON_MOVED_FLAG;
     public static final int MOUSE_WHEELUP_BUTTON = 64;
     public static final int MOUSE_WHEELDOWN_BUTTON = 65;
 
@@ -87,6 +94,10 @@ public final class TerminalEmulator {
     private static final int ESC_CSI_UNSUPPORTED_PARAMETER_BYTE = 22;
     /** Escape processing: ESC [ <parameter bytes> <intermediate bytes> */
     private static final int ESC_CSI_UNSUPPORTED_INTERMEDIATE_BYTE = 23;
+    /** Escape processing: ESC [ <, for the kitty keyboard protocol. */
+    private static final int ESC_CSI_LESSTHAN = 24;
+    /** Escape processing: ESC [ =, for the kitty keyboard protocol. */
+    private static final int ESC_CSI_EQUALS = 25;
 
     /** The number of parameter arguments including colon separated sub-parameters. */
     private static final int MAX_ESCAPE_PARAMETERS = 32;
@@ -267,6 +278,13 @@ public final class TerminalEmulator {
     /** If automatic scrolling of terminal is disabled */
     private boolean mAutoScrollDisabled;
 
+    /** If the terminal currently has input focus, as last reported by {@link #onFocusChanged(boolean)}. */
+    private boolean mHasFocus = true;
+
+    /** Kitty keyboard protocol flag stacks for main and alternate screens. */
+    private final KeyboardFlags mMainKeyboardFlags = new KeyboardFlags();
+    private final KeyboardFlags mAltKeyboardFlags = new KeyboardFlags();
+
     private byte mUtf8ToFollow, mUtf8Index;
     private final byte[] mUtf8InputBuffer = new byte[4];
     private int mLastEmittedCodePoint = -1;
@@ -373,7 +391,7 @@ public final class TerminalEmulator {
         if (row < 1) row = 1;
         if (row > mRows) row = mRows;
 
-        if (mouseButton == MOUSE_LEFT_BUTTON_MOVED && !isDecsetInternalBitSet(DECSET_BIT_MOUSE_TRACKING_BUTTON_EVENT)) {
+        if ((mouseButton & MOUSE_BUTTON_MOVED_FLAG) != 0 && !isDecsetInternalBitSet(DECSET_BIT_MOUSE_TRACKING_BUTTON_EVENT)) {
             // Do not send tracking.
         } else if (isDecsetInternalBitSet(DECSET_BIT_MOUSE_PROTOCOL_SGR)) {
             mSession.write(String.format("\033[<%d;%d;%d" + (pressed ? 'M' : 'm'), mouseButton, column, row));
@@ -688,6 +706,10 @@ public final class TerminalEmulator {
                         break;
                     case ESC_CSI_BIGGERTHAN:
                         doCsiBiggerThan(b);
+                        break;
+                    case ESC_CSI_LESSTHAN:
+                    case ESC_CSI_EQUALS:
+                        doCsiLessThanOrEquals(b);
                         break;
                     case ESC_CSI_DOLLAR:
                         boolean originMode = isDecsetInternalBitSet(DECSET_BIT_ORIGIN_MODE);
@@ -1188,6 +1210,11 @@ public final class TerminalEmulator {
             case '$':
                 continueSequence(ESC_CSI_QUESTIONMARK_ARG_DOLLAR);
                 return;
+            case 'u':
+                // "CSI ? u": query kitty keyboard protocol flags.
+                if (mArgIndex == 0 && mArgs[0] < 0)
+                    mSession.write("\033[?" + getKeyboardFlags() + "u");
+                break;
             default:
                 parseArg(b);
         }
@@ -1264,6 +1291,8 @@ public final class TerminalEmulator {
                 TerminalBuffer newScreen = setting ? mAltBuffer : mMainBuffer;
                 if (newScreen != mScreen) {
                     boolean resized = !(newScreen.mColumns == mColumns && newScreen.mScreenRows == mRows);
+                    // Reset alternate screen keyboard flags on entry so stale flags from prior runs do not persist.
+                    if (setting) mAltKeyboardFlags.reset();
                     if (setting) saveCursor();
                     mScreen = newScreen;
                     if (!setting) {
@@ -1315,6 +1344,9 @@ public final class TerminalEmulator {
                 if (getArg0(0) == 0) {
                     mSession.write("\033P>|TermuxLite " + com.termux.lite.BuildConfig.VERSION_NAME + "\033\\");
                 }
+                break;
+            case 'u':
+                getCurrentKeyboardFlags().push(getArg(0, 0, false));
                 break;
             case 'm':
                 // https://bugs.launchpad.net/gnome-terminal/+bug/96676/comments/25
@@ -1378,6 +1410,80 @@ public final class TerminalEmulator {
             default:
                 parseArg(b);
                 break;
+        }
+    }
+
+    /** Processes {@code CSI < number u} (pop) and {@code CSI = flags ; mode u} (set) for kitty keyboard flags. */
+    private void doCsiLessThanOrEquals(int b) {
+        if ((b >= '0' && b <= '9') || b == ';' || b == ':') {
+            parseArg(b);
+        } else if (b == 'u') {
+            if (mEscapeState == ESC_CSI_LESSTHAN)
+                getCurrentKeyboardFlags().pop(getArg0(1));
+            else
+                getCurrentKeyboardFlags().set(getArg(0, 0, false), getArg(1, 1, true));
+            finishSequence();
+        } else if (b >= 0x30 && b <= 0x3F) {
+            continueSequence(ESC_CSI_UNSUPPORTED_PARAMETER_BYTE);
+        } else {
+            doCsiUnsupportedParameterOrIntermediateByte(b);
+        }
+    }
+
+    /** Get active kitty keyboard protocol flags for the current screen, or 0 for legacy input. */
+    public int getKeyboardFlags() {
+        return getCurrentKeyboardFlags().get();
+    }
+
+    /** Reset kitty keyboard protocol flags on both screens (used on reset or session exit). */
+    public void resetKeyboardFlags() {
+        mMainKeyboardFlags.reset();
+        mAltKeyboardFlags.reset();
+    }
+
+    private KeyboardFlags getCurrentKeyboardFlags() {
+        return mScreen == mAltBuffer ? mAltKeyboardFlags : mMainKeyboardFlags;
+    }
+
+    /** Bounded stack (max 16 entries) of kitty keyboard protocol flags per screen. */
+    static final class KeyboardFlags {
+        static final int SUPPORTED_FLAGS = KeyHandler.KEYBOARD_FLAG_DISAMBIGUATE;
+        static final int MAX_ENTRIES = 16;
+
+        private final int[] mEntries = new int[MAX_ENTRIES + 1];
+        private int mDepth;
+
+        int get() {
+            return mEntries[mDepth];
+        }
+
+        void push(int flags) {
+            if (mDepth == MAX_ENTRIES) {
+                System.arraycopy(mEntries, 2, mEntries, 1, MAX_ENTRIES - 1);
+            } else {
+                mDepth++;
+            }
+            mEntries[mDepth] = flags & SUPPORTED_FLAGS;
+        }
+
+        void pop(int count) {
+            mDepth = Math.max(0, mDepth - Math.max(1, count));
+            if (mDepth == 0) mEntries[0] = 0;
+        }
+
+        void set(int flags, int mode) {
+            flags &= SUPPORTED_FLAGS;
+            switch (mode) {
+                case 1: mEntries[mDepth] = flags; break;
+                case 2: mEntries[mDepth] |= flags; break;
+                case 3: mEntries[mDepth] &= ~flags; break;
+                default: break;
+            }
+        }
+
+        void reset() {
+            mDepth = 0;
+            mEntries[0] = 0;
         }
     }
 
@@ -1606,14 +1712,17 @@ public final class TerminalEmulator {
                     case 0: // Erase from the active position to the end of the screen, inclusive (default).
                         blockClear(mCursorCol, mCursorRow, mColumns - mCursorCol);
                         blockClear(0, mCursorRow + 1, mColumns, mRows - (mCursorRow + 1));
+                        mScreen.clearPromptMarks(mCursorRow + 1, mRows);
                         break;
                     case 1: // Erase from start of the screen to the active position, inclusive.
                         blockClear(0, 0, mColumns, mCursorRow);
                         blockClear(0, mCursorRow, mCursorCol + 1);
+                        mScreen.clearPromptMarks(0, mCursorRow);
                         break;
                     case 2: // Erase all of the display - all lines are erased, changed to single-width, and the cursor does not
                         // move..
                         blockClear(0, 0, mColumns, mRows);
+                        mScreen.clearPromptMarks(0, mRows);
                         break;
                     case 3: // Delete all lines saved in the scrollback buffer (xterm etc)
                         mMainBuffer.clearTranscript();
@@ -1719,9 +1828,11 @@ public final class TerminalEmulator {
             case '>': // "Esc [ >" -- start of a private parameter byte
                 continueSequence(ESC_CSI_BIGGERTHAN);
                 break;
-            case '<': // "Esc [ <" -- start of a private parameter byte
-            case '=': // "Esc [ =" -- start of a private parameter byte
-                continueSequence(ESC_CSI_UNSUPPORTED_PARAMETER_BYTE);
+            case '<': // "Esc [ <" -- kitty keyboard protocol pop
+                continueSequence(ESC_CSI_LESSTHAN);
+                break;
+            case '=': // "Esc [ =" -- kitty keyboard protocol set
+                continueSequence(ESC_CSI_EQUALS);
                 break;
             case '`': // Horizontal position absolute (HPA - http://www.vt100.net/docs/vt510-rm/HPA).
                 setCursorColRespectingOriginMode(getArg0(1) - 1);
@@ -2028,6 +2139,38 @@ public final class TerminalEmulator {
         }
     }
 
+    /** Check if an OSC 9 payload is a ConEmu progress/status command (9;1..12) rather than notification text. */
+    static boolean isConEmuOsc9Command(@NonNull String textParameter) {
+        int length = textParameter.length();
+        int i = 0;
+        int number = 0;
+        while (i < length && i < 3 && textParameter.charAt(i) >= '0' && textParameter.charAt(i) <= '9') {
+            number = number * 10 + (textParameter.charAt(i) - '0');
+            i++;
+        }
+        if (i == 0 || i > 2) return false;
+        return (i == length || textParameter.charAt(i) == ';') && number >= 1 && number <= 12;
+    }
+
+    /** Extract OSC 133 semantic prompt mark bit (A/B/C/D) or 0 if unsupported. */
+    static int getPromptMark(@NonNull String textParameter) {
+        if (textParameter.isEmpty() || (textParameter.length() > 1 && textParameter.charAt(1) != ';')) return 0;
+        switch (textParameter.charAt(0)) {
+            case 'A': return TerminalBuffer.PROMPT_MARK_PROMPT_START;
+            case 'B': return TerminalBuffer.PROMPT_MARK_COMMAND_START;
+            case 'C': return TerminalBuffer.PROMPT_MARK_OUTPUT_START;
+            case 'D': return TerminalBuffer.PROMPT_MARK_COMMAND_END;
+            default: return 0;
+        }
+    }
+
+    private void doOscPromptMark(@NonNull String textParameter) {
+        int mark = getPromptMark(textParameter);
+        if (mark == 0 || mScreen != mMainBuffer) return;
+        int column = mAboutToAutoWrap ? mCursorCol + 1 : mCursorCol;
+        mScreen.setPromptMark(mCursorRow, column, mark);
+    }
+
     /** An Operating System Controls (OSC) Set Text Parameters. May come here from BEL or ST. */
     private void doOscSetTextParameters(String bellOrStringTerminator) {
         int value = -1;
@@ -2122,6 +2265,14 @@ public final class TerminalEmulator {
                     }
                 }
                 break;
+            case 9: // Post a notification (iTerm2): "9;$body", ignoring ConEmu "9;1..12" commands.
+                if (!isConEmuOsc9Command(textParameter)) {
+                    mSession.onTerminalNotification(null, textParameter);
+                }
+                break;
+            case 133: // Shell integration marks (FinalTerm semantic prompts: A/B/C/D).
+                doOscPromptMark(textParameter);
+                break;
             case 52: // Manipulate Selection Data. Skip the optional first selection parameter(s).
                 int startIndex = textParameter.indexOf(";") + 1;
                 try {
@@ -2163,6 +2314,17 @@ public final class TerminalEmulator {
             case 112: // Reset cursor color.
                 mColors.reset(TextStyle.COLOR_INDEX_FOREGROUND + (value - 110));
                 mSession.onColorsChanged();
+                break;
+            case 777: // rxvt-unicode notification: "777;notify;$title;$body".
+                if (textParameter.startsWith("notify;")) {
+                    String notification = textParameter.substring("notify;".length());
+                    int sep = notification.indexOf(';');
+                    if (sep < 0) {
+                        mSession.onTerminalNotification(notification, "");
+                    } else {
+                        mSession.onTerminalNotification(notification.substring(0, sep), notification.substring(sep + 1));
+                    }
+                }
                 break;
             case 119: // Reset highlight color.
                 break;
@@ -2580,6 +2742,7 @@ public final class TerminalEmulator {
 
         // XXX: Should we set terminal driver back to IUTF8 with termios?
         mUtf8Index = mUtf8ToFollow = 0;
+        resetKeyboardFlags();
 
         mColors.reset();
         mSession.onColorsChanged();
@@ -2601,6 +2764,21 @@ public final class TerminalEmulator {
         if (!Objects.equals(oldTitle, newTitle)) {
             mSession.titleChanged(oldTitle, newTitle);
         }
+    }
+
+    /**
+     * Notify the terminal that focus changed. If DECSET 1004 is active and focus state changed,
+     * sends {@code \033[I} (focus in) or {@code \033[O} (focus out).
+     */
+    public void onFocusChanged(boolean hasFocus) {
+        if (hasFocus == mHasFocus) return;
+        mHasFocus = hasFocus;
+        if (isDecsetInternalBitSet(DECSET_BIT_SEND_FOCUS_EVENTS))
+            mSession.write(hasFocus ? "\033[I" : "\033[O");
+    }
+
+    public boolean hasFocus() {
+        return mHasFocus;
     }
 
     /** If DECSET 2004 is set, prefix paste with "\033[200~" and suffix with "\033[201~". */

@@ -28,6 +28,10 @@ public interface TerminalSessionClient {
 
     void setTerminalShellPid(@NonNull TerminalSession session, int pid);
 
+    /** Called when a terminal program emits OSC 9 or OSC 777;notify while session may be unfocused. */
+    default void onTerminalNotification(@NonNull TerminalSession session, @Nullable String title, @NonNull String body) {
+    }
+
 
 
     Integer getTerminalCursorStyle();

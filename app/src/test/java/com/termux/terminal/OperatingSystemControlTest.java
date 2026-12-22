@@ -193,4 +193,30 @@ public class OperatingSystemControlTest extends TerminalTestCase {
 		assertEnteringStringGivesResponse("\033]10;?\033\\", "\033]10;rgb:abab/cdcd/0000\033\\");
 	}
 
+	public void testOscNotificationsAndPromptMarks() {
+		withTerminalSized(10, 4);
+		assertTrue(TerminalEmulator.isConEmuOsc9Command("4;1;50"));
+		assertTrue(TerminalEmulator.isConEmuOsc9Command("12"));
+		assertFalse(TerminalEmulator.isConEmuOsc9Command("4 files"));
+		assertFalse(TerminalEmulator.isConEmuOsc9Command("Build done"));
+
+		enterString("\033]9;Build finished\007");
+		enterString("\033]9;4;1;75\007"); // ConEmu progress: ignored as notification
+		enterString("\033]777;notify;Codex;Task done\033\\");
+		enterString("\033]777;other;ignored\007");
+		assertEquals(2, mOutput.notifications.size());
+		assertEquals("null|Build finished", mOutput.notifications.get(0));
+		assertEquals("Codex|Task done", mOutput.notifications.get(1));
+
+		// OSC 133 marks record on main buffer and survive column reflow:
+		enterString("\033]133;A\007$ \033]133;B\007ls\r\n\033]133;C\007out\r\n\033]133;D;0\007");
+		TerminalBuffer screen = mTerminal.getScreen();
+		assertEquals(TerminalBuffer.PROMPT_MARK_PROMPT_START | TerminalBuffer.PROMPT_MARK_COMMAND_START, screen.getPromptMarks(0));
+		assertEquals(TerminalBuffer.PROMPT_MARK_OUTPUT_START, screen.getPromptMarks(1));
+		assertEquals(TerminalBuffer.PROMPT_MARK_COMMAND_END, screen.getPromptMarks(2));
+
+		mTerminal.resize(5, 4, INITIAL_CELL_WIDTH_PIXELS, INITIAL_CELL_HEIGHT_PIXELS);
+		assertTrue((screen.getPromptMarks(0) & TerminalBuffer.PROMPT_MARK_PROMPT_START) != 0);
+	}
+
 }

@@ -61,6 +61,12 @@ public final class KeyHandler {
     public static final int KEYMOD_SHIFT = 0x20000000;
     public static final int KEYMOD_NUM_LOCK = 0x10000000;
 
+    /**
+     * The "disambiguate escape codes" flag of the kitty keyboard protocol, enabled with {@code CSI > 1 u}.
+     * Reports modified non-text keys and Ctrl/Alt text combinations with {@code CSI u} sequences.
+     */
+    public static final int KEYBOARD_FLAG_DISAMBIGUATE = 1;
+
     private static final Map<String, Integer> TERMCAP_TO_KEYCODE = new HashMap<>();
 
     static {
@@ -129,6 +135,33 @@ public final class KeyHandler {
         TERMCAP_TO_KEYCODE.put("@8", KEYCODE_NUMPAD_ENTER);
     }
 
+    /**
+     * Returns the control code point corresponding to {@code codePoint} when Ctrl is held
+     * (e.g. {@code 1} for {@code 'a'}, {@code 0} for {@code ' '} / {@code '@'}, {@code 31} for {@code '/'}).
+     */
+    public static int getCodePointWithCtrl(int codePoint) {
+        if (codePoint >= 'a' && codePoint <= 'z') {
+            return codePoint - 'a' + 1;
+        } else if (codePoint >= 'A' && codePoint <= 'Z') {
+            return codePoint - 'A' + 1;
+        } else if (codePoint == ' ' || codePoint == '2' || codePoint == '@') {
+            return 0; // ^@ (NUL)
+        } else if (codePoint == '[' || codePoint == '3') {
+            return 27; // ^[ (Esc)
+        } else if (codePoint == '\\' || codePoint == '4') {
+            return 28;
+        } else if (codePoint == ']' || codePoint == '5') {
+            return 29;
+        } else if (codePoint == '^' || codePoint == '6') {
+            return 30; // control-^
+        } else if (codePoint == '_' || codePoint == '7' || codePoint == '/') {
+            return 31;
+        } else if (codePoint == '8' || codePoint == '?') {
+            return 127; // ^? (DEL)
+        }
+        return codePoint;
+    }
+
     static String getCodeFromTermcap(String termcap, boolean cursorKeysApplication, boolean keypadApplication) {
         Integer keyCodeAndMod = TERMCAP_TO_KEYCODE.get(termcap);
         if (keyCodeAndMod == null) return null;
@@ -154,6 +187,83 @@ public final class KeyHandler {
     }
 
     public static String getCode(int keyCode, int keyMode, boolean cursorApp, boolean keypadApplication) {
+        return getCode(keyCode, keyMode, cursorApp, keypadApplication, 0);
+    }
+
+    /** Get the escape sequence for {@code keyCode} under the active kitty keyboard protocol {@code keyboardFlags}. */
+    public static String getCode(int keyCode, int keyMode, boolean cursorApp, boolean keypadApplication, int keyboardFlags) {
+        if ((keyboardFlags & KEYBOARD_FLAG_DISAMBIGUATE) != 0) {
+            String code = getDisambiguatedCode(keyCode, keyMode);
+            if (code != null) return code;
+        }
+        return getLegacyCode(keyCode, keyMode, cursorApp, keypadApplication);
+    }
+
+    /**
+     * Get the {@code CSI key; modifiers u} sequence for legacy text keys typed with Ctrl or Alt when
+     * {@link #KEYBOARD_FLAG_DISAMBIGUATE} is enabled, or {@code null} to use legacy handling.
+     */
+    public static String getCodePointCode(int codePoint, boolean ctrl, boolean alt, int keyboardFlags) {
+        if ((keyboardFlags & KEYBOARD_FLAG_DISAMBIGUATE) == 0 || (!ctrl && !alt)) return null;
+        int key = codePoint;
+        boolean shift = false;
+        if (key >= 'A' && key <= 'Z') {
+            key += 'a' - 'A';
+            shift = true;
+        } else if (!((key >= 'a' && key <= 'z') || (key >= '0' && key <= '9') || "`-=[]\\;',./".indexOf(key) >= 0)) {
+            return null;
+        }
+        return csiU(key, 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0));
+    }
+
+    private static String getDisambiguatedCode(int keyCode, int keyMode) {
+        keyMode &= ~KEYMOD_NUM_LOCK;
+        int modifiers = 0;
+        if ((keyMode & KEYMOD_SHIFT) != 0) modifiers |= 1;
+        if ((keyMode & KEYMOD_ALT) != 0) modifiers |= 2;
+        if ((keyMode & KEYMOD_CTRL) != 0) modifiers |= 4;
+        if (modifiers != 0) modifiers++;
+
+        switch (keyCode) {
+            case KEYCODE_ESCAPE:
+            case KEYCODE_BACK:
+                return csiU(27, modifiers);
+            case KEYCODE_ENTER:
+                return modifiers == 0 ? null : csiU(13, modifiers);
+            case KEYCODE_TAB:
+                return modifiers == 0 || keyMode == KEYMOD_SHIFT ? null : csiU(9, modifiers);
+            case KEYCODE_DEL:
+                return modifiers == 0 ? null : csiU(127, modifiers);
+            case KEYCODE_DPAD_UP:
+                return modifiers == 0 ? "\033[A" : null;
+            case KEYCODE_DPAD_DOWN:
+                return modifiers == 0 ? "\033[B" : null;
+            case KEYCODE_DPAD_RIGHT:
+                return modifiers == 0 ? "\033[C" : null;
+            case KEYCODE_DPAD_LEFT:
+                return modifiers == 0 ? "\033[D" : null;
+            case KEYCODE_MOVE_HOME:
+                return modifiers == 0 ? "\033[H" : null;
+            case KEYCODE_MOVE_END:
+                return modifiers == 0 ? "\033[F" : null;
+            case KEYCODE_F1:
+                return modifiers == 0 ? "\033[P" : null;
+            case KEYCODE_F2:
+                return modifiers == 0 ? "\033[Q" : null;
+            case KEYCODE_F3:
+                return modifiers == 0 ? "\033[13~" : "\033[13;" + modifiers + "~";
+            case KEYCODE_F4:
+                return modifiers == 0 ? "\033[S" : null;
+            default:
+                return null;
+        }
+    }
+
+    private static String csiU(int key, int modifiers) {
+        return "\033[" + key + (modifiers == 0 ? "" : ";" + modifiers) + "u";
+    }
+
+    private static String getLegacyCode(int keyCode, int keyMode, boolean cursorApp, boolean keypadApplication) {
         boolean numLockOn = (keyMode & KEYMOD_NUM_LOCK) != 0;
         keyMode &= ~KEYMOD_NUM_LOCK;
         switch (keyCode) {

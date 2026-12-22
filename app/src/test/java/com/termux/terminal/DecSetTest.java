@@ -104,4 +104,63 @@ public class DecSetTest extends TerminalTestCase {
 		assertFalse(mTerminal.isSynchronizedOutputActive());
 	}
 
+	/** DECSET 1004 focus reporting sends CSI I / CSI O only when enabled and focus changes. */
+	public void testFocusReportingAndMouseButtons() {
+		withTerminalSized(10, 5);
+		mTerminal.onFocusChanged(false);
+		assertEquals("", mOutput.getOutputAndClear());
+
+		enterString("\033[?1004h");
+		mTerminal.onFocusChanged(false); // already unfocused
+		assertEquals("", mOutput.getOutputAndClear());
+		mTerminal.onFocusChanged(true);
+		assertEquals("\033[I", mOutput.getOutputAndClear());
+		mTerminal.onFocusChanged(true); // unchanged
+		assertEquals("", mOutput.getOutputAndClear());
+		mTerminal.onFocusChanged(false);
+		assertEquals("\033[O", mOutput.getOutputAndClear());
+
+		// SGR middle/right mouse button + button-event gating:
+		enterString("\033[?1000h\033[?1006h");
+		mTerminal.sendMouseEvent(TerminalEmulator.MOUSE_MIDDLE_BUTTON, 3, 2, true);
+		assertEquals("\033[<1;3;2M", mOutput.getOutputAndClear());
+		mTerminal.sendMouseEvent(TerminalEmulator.MOUSE_RIGHT_BUTTON_MOVED, 4, 2, true);
+		assertEquals("", mOutput.getOutputAndClear()); // ignored without DECSET 1002
+
+		enterString("\033[?1002h");
+		mTerminal.sendMouseEvent(TerminalEmulator.MOUSE_RIGHT_BUTTON_MOVED, 4, 2, true);
+		assertEquals("\033[<34;4;2M", mOutput.getOutputAndClear());
+	}
+
+	/** Kitty keyboard protocol push, query, set, pop, alt-screen isolation, and reset. */
+	public void testKittyKeyboardFlagsLifecycle() {
+		withTerminalSized(10, 5);
+		assertEquals(0, mTerminal.getKeyboardFlags());
+		assertEnteringStringGivesResponse("\033[?u", "\033[?0u");
+
+		enterString("\033[>1u");
+		assertEquals(1, mTerminal.getKeyboardFlags());
+		assertEnteringStringGivesResponse("\033[?u", "\033[?1u");
+
+		// Alternate screen starts with clean stack and isolates main flags:
+		enterString("\033[?1049h");
+		assertEquals(0, mTerminal.getKeyboardFlags());
+		enterString("\033[=1;2u");
+		assertEquals(1, mTerminal.getKeyboardFlags());
+		enterString("\033[=1;3u");
+		assertEquals(0, mTerminal.getKeyboardFlags());
+		enterString("\033[?1049l");
+		assertEquals(1, mTerminal.getKeyboardFlags());
+
+		// Pop restores previous flags:
+		enterString("\033[<u");
+		assertEquals(0, mTerminal.getKeyboardFlags());
+
+		// Soft/hard reset clears flags:
+		enterString("\033[>1u");
+		assertEquals(1, mTerminal.getKeyboardFlags());
+		mTerminal.reset();
+		assertEquals(0, mTerminal.getKeyboardFlags());
+	}
+
 }

@@ -5,6 +5,8 @@ import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 
+import androidx.annotation.Nullable;
+
 import com.termux.terminal.TerminalBuffer;
 import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalRow;
@@ -32,6 +34,7 @@ public final class TerminalRenderer {
     final int mFontLineSpacingAndAscent;
 
     private final float[] asciiMeasures = new float[127];
+    private final int[] mRowHighlights = new int[TerminalHighlighter.MAX_HIGHLIGHTS_PER_ROW * TerminalHighlighter.VALUES_PER_HIGHLIGHT];
 
     public TerminalRenderer(int textSize, Typeface typeface) {
         mTextSize = textSize;
@@ -62,6 +65,13 @@ public final class TerminalRenderer {
     /** Render the terminal to a canvas with smooth sub-row offset and an optional rectangular selection. */
     public final void render(TerminalEmulator mEmulator, Canvas canvas, int topRow, float subRowOffsetPx,
                              int selectionY1, int selectionY2, int selectionX1, int selectionX2) {
+        render(mEmulator, canvas, topRow, subRowOffsetPx, selectionY1, selectionY2, selectionX1, selectionX2, null);
+    }
+
+    /** Render the terminal to a canvas with smooth sub-row offset, selection, and optional highlights. */
+    public final void render(TerminalEmulator mEmulator, Canvas canvas, int topRow, float subRowOffsetPx,
+                             int selectionY1, int selectionY2, int selectionX1, int selectionX2,
+                             @Nullable TerminalHighlighter highlighter) {
         final boolean reverseVideo = mEmulator.isReverseVideo();
         final int columns = mEmulator.mColumns;
         final int cursorCol = mEmulator.getCursorCol();
@@ -70,6 +80,8 @@ public final class TerminalRenderer {
         final TerminalBuffer screen = mEmulator.getScreen();
         final int[] palette = mEmulator.mColors.mCurrentColors;
         final int cursorShape = mEmulator.getCursorStyle();
+        final boolean hasHighlights = highlighter != null && highlighter.onPrepareRender(mEmulator);
+        final int[] rowHighlights = mRowHighlights;
 
         if (reverseVideo)
             canvas.drawColor(palette[TextStyle.COLOR_INDEX_FOREGROUND], PorterDuff.Mode.SRC);
@@ -108,6 +120,12 @@ public final class TerminalRenderer {
             final char[] line = lineObject.mText;
             final int charsUsedInLine = lineObject.getSpaceUsed();
 
+            final int highlightCount = hasHighlights
+                ? Math.min(highlighter.getHighlights(mEmulator, row, rowHighlights), TerminalHighlighter.MAX_HIGHLIGHTS_PER_ROW)
+                : 0;
+            int nextHighlight = 0;
+            int lastRunHighlight = -1;
+
             long lastRunStyle = 0;
             boolean lastRunInsideCursor = false;
             boolean lastRunInsideSelection = false;
@@ -132,6 +150,15 @@ public final class TerminalRenderer {
                 final int clusterWcWidth = pairChars > 0 ? 2 : codePointWcWidth;
                 final boolean insideCursor = (cursorX == column || (clusterWcWidth == 2 && cursorX == column + 1));
                 final boolean insideSelection = column >= selx1 && column <= selx2;
+                int highlight = -1;
+                if (highlightCount > 0) {
+                    while (nextHighlight < highlightCount && rowHighlights[nextHighlight * TerminalHighlighter.VALUES_PER_HIGHLIGHT + 1] <= column) {
+                        nextHighlight++;
+                    }
+                    if (nextHighlight < highlightCount && rowHighlights[nextHighlight * TerminalHighlighter.VALUES_PER_HIGHLIGHT] <= column) {
+                        highlight = nextHighlight;
+                    }
+                }
 
                 // Check if the measured text width for this code point (or flag cluster) is not the same as that expected by wcwidth().
                 // This could happen for some fonts which are not truly monospace, or for more exotic characters such as
@@ -142,7 +169,7 @@ public final class TerminalRenderer {
                     : mTextPaint.measureText(line, currentCharIndex, clusterCharCount);
                 final boolean fontWidthMismatch = Math.abs(measuredCodePointWidth / mFontWidth - clusterWcWidth) > 0.01;
 
-                if (style != lastRunStyle || insideCursor != lastRunInsideCursor || insideSelection != lastRunInsideSelection || fontWidthMismatch || lastRunFontWidthMismatch) {
+                if (style != lastRunStyle || insideCursor != lastRunInsideCursor || insideSelection != lastRunInsideSelection || highlight != lastRunHighlight || fontWidthMismatch || lastRunFontWidthMismatch) {
                     if (column == 0 || column == lastRunStartColumn) {
                         // Skip first column as there is nothing to draw, just record the current style.
                     } else {
@@ -153,14 +180,17 @@ public final class TerminalRenderer {
                         if (lastRunInsideCursor && cursorShape == TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK) {
                             invertCursorTextColor = true;
                         }
+                        int hlBg = lastRunHighlight >= 0 ? rowHighlights[lastRunHighlight * TerminalHighlighter.VALUES_PER_HIGHLIGHT + 2] : 0;
+                        int hlFg = lastRunHighlight >= 0 ? rowHighlights[lastRunHighlight * TerminalHighlighter.VALUES_PER_HIGHLIGHT + 3] : 0;
                         drawTextRun(canvas, line, palette, heightOffset, lastRunStartColumn, columnWidthSinceLastRun,
                             lastRunStartIndex, charsSinceLastRun, measuredWidthForRun,
-                            cursorColor, cursorShape, lastRunStyle, reverseVideo || invertCursorTextColor || lastRunInsideSelection);
+                            cursorColor, cursorShape, lastRunStyle, reverseVideo || invertCursorTextColor || lastRunInsideSelection, hlBg, hlFg);
                     }
                     measuredWidthForRun = 0.f;
                     lastRunStyle = style;
                     lastRunInsideCursor = insideCursor;
                     lastRunInsideSelection = insideSelection;
+                    lastRunHighlight = highlight;
                     lastRunStartColumn = column;
                     lastRunStartIndex = currentCharIndex;
                     lastRunFontWidthMismatch = fontWidthMismatch;
@@ -182,14 +212,16 @@ public final class TerminalRenderer {
             if (lastRunInsideCursor && cursorShape == TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK) {
                 invertCursorTextColor = true;
             }
+            int hlBg = lastRunHighlight >= 0 ? rowHighlights[lastRunHighlight * TerminalHighlighter.VALUES_PER_HIGHLIGHT + 2] : 0;
+            int hlFg = lastRunHighlight >= 0 ? rowHighlights[lastRunHighlight * TerminalHighlighter.VALUES_PER_HIGHLIGHT + 3] : 0;
             drawTextRun(canvas, line, palette, heightOffset, lastRunStartColumn, columnWidthSinceLastRun, lastRunStartIndex, charsSinceLastRun,
-                measuredWidthForRun, cursorColor, cursorShape, lastRunStyle, reverseVideo || invertCursorTextColor || lastRunInsideSelection);
+                measuredWidthForRun, cursorColor, cursorShape, lastRunStyle, reverseVideo || invertCursorTextColor || lastRunInsideSelection, hlBg, hlFg);
         }
     }
 
     private void drawTextRun(Canvas canvas, char[] text, int[] palette, float y, int startColumn, int runWidthColumns,
                              int startCharIndex, int runWidthChars, float mes, int cursor, int cursorStyle,
-                             long textStyle, boolean reverseVideo) {
+                             long textStyle, boolean reverseVideo, int highlightBg, int highlightFg) {
         int foreColor = TextStyle.decodeForeColor(textStyle);
         final int effect = TextStyle.decodeEffect(textStyle);
         int backColor = TextStyle.decodeBackColor(textStyle);
@@ -207,6 +239,11 @@ public final class TerminalRenderer {
 
         if ((backColor & 0xff000000) != 0xff000000) {
             backColor = palette[backColor];
+        }
+
+        if (highlightBg != 0) {
+            foreColor = highlightFg;
+            backColor = highlightBg;
         }
 
         // Reverse video here if _one and only one_ of the reverse flags are set:

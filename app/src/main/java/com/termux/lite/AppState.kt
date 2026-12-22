@@ -28,6 +28,8 @@ object AppState {
     var fontSize: Int by mutableIntStateOf(Prefs.defaultTextSize)
     var fontId: String by mutableStateOf(TermFonts.DEFAULT_ID)
     var settingsOpen: Boolean by mutableStateOf(false)
+    var searchOpen: Boolean by mutableStateOf(false)
+    var searchTick: Int by mutableIntStateOf(0)
     var drawerOpen: Boolean by mutableStateOf(false)
     var pendingDrawerClose: Boolean by mutableStateOf(false)
     var sessions: List<SessionInfo> by mutableStateOf(emptyList())

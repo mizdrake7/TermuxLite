@@ -19,6 +19,19 @@ public final class TerminalBuffer {
     private int mActiveTranscriptRows = 0;
     /** The index in the circular buffer where the visible screen starts. */
     private int mScreenFirstRow = 0;
+    /** Cumulative rows shifted upward out of view since buffer creation. */
+    private long mScrolledRowsCount = 0;
+
+    /** OSC 133 ; A - prompt starts. */
+    public static final int PROMPT_MARK_PROMPT_START = 1;
+    /** OSC 133 ; B - command input starts (prompt ends). */
+    public static final int PROMPT_MARK_COMMAND_START = 1 << 1;
+    /** OSC 133 ; C - command output starts. */
+    public static final int PROMPT_MARK_OUTPUT_START = 1 << 2;
+    /** OSC 133 ; D - command finished. */
+    public static final int PROMPT_MARK_COMMAND_END = 1 << 3;
+    public static final int PROMPT_MARK_ALL = PROMPT_MARK_PROMPT_START | PROMPT_MARK_COMMAND_START |
+        PROMPT_MARK_OUTPUT_START | PROMPT_MARK_COMMAND_END;
 
     /**
      * Create a transcript screen.
@@ -201,6 +214,51 @@ public final class TerminalBuffer {
         return mActiveTranscriptRows + mScreenRows;
     }
 
+    /** Total rows scrolled upward since creation (stable coordinate anchor for search). */
+    public long getScrolledRowsCount() {
+        return mScrolledRowsCount;
+    }
+
+    /** Returns the allocated [TerminalRow] at external {@code row}, or {@code null} if blank. */
+    public TerminalRow getRowIfAllocated(int externalRow) {
+        return mLines[externalToInternalRow(externalRow)];
+    }
+
+    /** Record an OSC 133 prompt mark at external {@code row} and {@code column}. */
+    public void setPromptMark(int row, int column, int mark) {
+        allocateFullLineIfNecessary(externalToInternalRow(row)).setPromptMark(mark, column);
+    }
+
+    /** Returns the bitmask of OSC 133 prompt marks on external {@code row}. */
+    public int getPromptMarks(int row) {
+        TerminalRow line = mLines[externalToInternalRow(row)];
+        return line == null ? 0 : line.mPromptMarks;
+    }
+
+    /** Returns column of {@code mark} on external {@code row}, or -1 if absent. */
+    public int getPromptMarkColumn(int row, int mark) {
+        TerminalRow line = mLines[externalToInternalRow(row)];
+        return line == null || (line.mPromptMarks & mark) == 0 ? -1 : line.getPromptMarkColumn(mark);
+    }
+
+    /** Clear OSC 133 prompt marks for rows in {@code [startRow, endRow)}. */
+    public void clearPromptMarks(int startRow, int endRow) {
+        for (int row = Math.max(startRow, -mActiveTranscriptRows); row < Math.min(endRow, mScreenRows); row++) {
+            TerminalRow line = mLines[externalToInternalRow(row)];
+            if (line != null) line.mPromptMarks = 0;
+        }
+    }
+
+    private int copyPromptMarks(TerminalRow from, int marks, int fromColumn, int toRow, int toColumn, boolean all) {
+        for (int mark = 1; mark <= PROMPT_MARK_ALL; mark <<= 1) {
+            if ((marks & mark) != 0 && (all || from.getPromptMarkColumn(mark) <= fromColumn)) {
+                allocateFullLineIfNecessary(externalToInternalRow(toRow)).setPromptMark(mark, toColumn);
+                marks &= ~mark;
+            }
+        }
+        return marks;
+    }
+
     /**
      * Convert a row value from the public external coordinate system to our internal private coordinate system.
      *
@@ -273,6 +331,7 @@ public final class TerminalBuffer {
             }
             mScreenFirstRow += shiftDownOfTopRow;
             mScreenFirstRow = (mScreenFirstRow < 0) ? (mScreenFirstRow + mTotalRows) : (mScreenFirstRow % mTotalRows);
+            mScrolledRowsCount += shiftDownOfTopRow;
             mTotalRows = newTotalRows;
             mActiveTranscriptRows = altScreen ? 0 : Math.max(0, mActiveTranscriptRows + shiftDownOfTopRow);
             cursor[1] -= shiftDownOfTopRow;
@@ -313,8 +372,8 @@ public final class TerminalBuffer {
 
                 TerminalRow oldLine = oldLines[internalOldRow];
                 boolean cursorAtThisRow = externalOldRow == oldCursorRow;
-                // The cursor may only be on a non-null line, which we should not skip:
-                if (oldLine == null || (!(!newCursorPlaced && cursorAtThisRow)) && oldLine.isBlank()) {
+                // Keep non-blank lines, the cursor line, and any row carrying OSC 133 prompt marks.
+                if (oldLine == null || (!(!newCursorPlaced && cursorAtThisRow)) && oldLine.isBlank() && oldLine.mPromptMarks == 0) {
                     skippedBlankLines++;
                     continue;
                 } else if (skippedBlankLines > 0) {
@@ -345,6 +404,7 @@ public final class TerminalBuffer {
 
                 int currentOldCol = 0;
                 long styleAtCol = 0;
+                int marksToCopy = oldLine.mPromptMarks;
                 for (int i = 0; i < lastNonSpaceIndex; i++) {
                     // Note that looping over java character, not cells.
                     char c = oldLine.mText[i];
@@ -365,6 +425,10 @@ public final class TerminalBuffer {
                         currentOutputExternalColumn = 0;
                     }
 
+                    if (marksToCopy != 0 && displayWidth > 0) {
+                        marksToCopy = copyPromptMarks(oldLine, marksToCopy, currentOldCol, currentOutputExternalRow, currentOutputExternalColumn, false);
+                    }
+
                     int offsetDueToCombiningChar = ((displayWidth <= 0 && currentOutputExternalColumn > 0) ? 1 : 0);
                     int outputColumn = currentOutputExternalColumn - offsetDueToCombiningChar;
                     setChar(outputColumn, currentOutputExternalRow, codePoint, styleAtCol);
@@ -379,6 +443,9 @@ public final class TerminalBuffer {
                         currentOutputExternalColumn += displayWidth;
                         if (justToCursor && newCursorPlaced) break;
                     }
+                }
+                if (marksToCopy != 0) {
+                    copyPromptMarks(oldLine, marksToCopy, 0, currentOutputExternalRow, currentOutputExternalColumn, true);
                 }
                 // Old row has been copied. Check if we need to insert newline if old line was not wrapping:
                 if (externalOldRow != (oldScreenRows - 1) && !oldLine.mLineWrap) {
@@ -440,6 +507,7 @@ public final class TerminalBuffer {
 
         // Update the screen location in the ring buffer:
         mScreenFirstRow = (mScreenFirstRow + 1) % mTotalRows;
+        mScrolledRowsCount++;
         // Note that the history has grown if not already full:
         if (mActiveTranscriptRows < mTotalRows - mScreenRows) mActiveTranscriptRows++;
 

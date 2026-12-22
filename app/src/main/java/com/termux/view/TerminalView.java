@@ -16,6 +16,7 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.AttributeSet;
+import android.util.SparseBooleanArray;
 import android.view.ActionMode;
 import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
@@ -57,6 +58,9 @@ public class TerminalView extends View {
 
     public TerminalViewClient mClient;
 
+    @Nullable
+    private TerminalHighlighter mHighlighter;
+
     private TextSelectionCursorController mTextSelectionCursorController;
 
     private Handler mTerminalCursorBlinkerHandler;
@@ -79,6 +83,14 @@ public class TerminalView extends View {
     private int mMouseScrollStartX = -1, mMouseScrollStartY = -1;
     /** Keep track of the time when a touch event leading to sending mouse scroll events started. */
     private long mMouseStartDownTime = -1;
+    /** Mouse button currently pressed while mouse tracking is active, or -1 if none. */
+    private int mMouseTrackingPressedButton = -1;
+    private int mMouseTrackingLastColumn, mMouseTrackingLastRow;
+    /** Double/triple-tap selection tracking. */
+    private long mWordSelectionTapTime = -1;
+    private float mWordSelectionTapX, mWordSelectionTapY;
+    /** Tracks whether onKeyDown consumed each keyCode so unhandled system keys pass through onKeyUp. */
+    private final SparseBooleanArray mKeysHandledOnKeyDown = new SparseBooleanArray();
 
     final Scroller mScroller;
 
@@ -244,8 +256,9 @@ public class TerminalView extends View {
 
             @Override
             public boolean onDoubleTap(MotionEvent event) {
-                // Do not treat is as a single confirmed tap - it may be followed by zoom.
-                return false;
+                if (mEmulator == null) return false;
+                selectWordAt(event);
+                return true;
             }
 
             @Override
@@ -398,18 +411,11 @@ public class TerminalView extends View {
                     mEmulator.paste(text.toString());
                     return;
                 }
-                for (int i = 0; i < textLengthInChars; i++) {
-                    char firstChar = text.charAt(i);
-                    int codePoint;
-                    if (Character.isHighSurrogate(firstChar)) {
-                        if (++i < textLengthInChars) {
-                            codePoint = Character.toCodePoint(firstChar, text.charAt(i));
-                        } else {
-                            // At end of string, with no low surrogate following the high:
-                            codePoint = TerminalEmulator.UNICODE_REPLACEMENT_CHAR;
-                        }
-                    } else {
-                        codePoint = firstChar;
+                for (int i = 0; i < textLengthInChars; ) {
+                    int codePoint = Character.codePointAt(text, i);
+                    i += Character.charCount(codePoint);
+                    if (codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE) {
+                        codePoint = TerminalEmulator.UNICODE_REPLACEMENT_CHAR;
                     }
 
                     // Check onKeyDown() for details.
@@ -553,6 +559,14 @@ public class TerminalView extends View {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (mEmulator != null) {
+            mEmulator.onFocusChanged(hasWindowFocus && isFocusable());
+        }
+    }
+
+    @Override
     public boolean isOpaque() {
         return true;
     }
@@ -633,38 +647,81 @@ public class TerminalView extends View {
         final int action = event.getAction();
 
         if (isSelectingText()) {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN && isTripleTap(event)) {
+                mWordSelectionTapTime = -1;
+                getTextSelectionCursorController().selectLine(getColumnAndRow(event, true)[1]);
+            }
             updateFloatingToolbarVisibility(event);
             mGestureRecognizer.onTouchEvent(event);
             return true;
         } else if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
-            if (event.isButtonPressed(MotionEvent.BUTTON_SECONDARY)) {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) mMouseTrackingPressedButton = -1;
+
+            if (mEmulator.isMouseTrackingActive() &&
+                (mMouseTrackingPressedButton != -1 || (event.getMetaState() & KeyEvent.META_SHIFT_ON) == 0)) {
+                int button = sendMouseTrackingEvent(event);
+                if (button != TerminalEmulator.MOUSE_LEFT_BUTTON && button != -1) return true;
+            } else if (event.isButtonPressed(MotionEvent.BUTTON_SECONDARY)) {
                 if (action == MotionEvent.ACTION_DOWN) showContextMenu();
                 return true;
             } else if (event.isButtonPressed(MotionEvent.BUTTON_TERTIARY)) {
-                ClipboardManager clipboardManager = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-                ClipData clipData = clipboardManager.getPrimaryClip();
-                if (clipData != null) {
-                    ClipData.Item clipItem = clipData.getItemAt(0);
-                    if (clipItem != null) {
-                        CharSequence text = clipItem.coerceToText(getContext());
-                        if (!TextUtils.isEmpty(text)) mEmulator.paste(text.toString());
+                if (action == MotionEvent.ACTION_DOWN) {
+                    ClipboardManager clipboardManager = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+                    ClipData clipData = clipboardManager.getPrimaryClip();
+                    if (clipData != null) {
+                        ClipData.Item clipItem = clipData.getItemAt(0);
+                        if (clipItem != null) {
+                            CharSequence text = clipItem.coerceToText(getContext());
+                            if (!TextUtils.isEmpty(text)) mEmulator.paste(text.toString());
+                        }
                     }
                 }
-            } else if (mEmulator.isMouseTrackingActive()) { // BUTTON_PRIMARY.
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                    case MotionEvent.ACTION_UP:
-                        sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, event.getAction() == MotionEvent.ACTION_DOWN);
-                        break;
-                    case MotionEvent.ACTION_MOVE:
-                        sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, true);
-                        break;
-                }
+                return true;
             }
         }
 
         mGestureRecognizer.onTouchEvent(event);
         return true;
+    }
+
+    private int sendMouseTrackingEvent(MotionEvent event) {
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN: {
+                mMouseTrackingPressedButton = getTerminalMouseButton(event.getButtonState());
+                int[] columnAndRow = getColumnAndRow(event, false);
+                mMouseTrackingLastColumn = columnAndRow[0];
+                mMouseTrackingLastRow = columnAndRow[1];
+                sendMouseEventCode(event, mMouseTrackingPressedButton, true);
+                return mMouseTrackingPressedButton;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (mMouseTrackingPressedButton == -1) return -1;
+                int[] columnAndRow = getColumnAndRow(event, false);
+                if (columnAndRow[0] != mMouseTrackingLastColumn || columnAndRow[1] != mMouseTrackingLastRow) {
+                    mMouseTrackingLastColumn = columnAndRow[0];
+                    mMouseTrackingLastRow = columnAndRow[1];
+                    sendMouseEventCode(event, mMouseTrackingPressedButton | TerminalEmulator.MOUSE_BUTTON_MOVED_FLAG, true);
+                }
+                return mMouseTrackingPressedButton;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL: {
+                int button = mMouseTrackingPressedButton;
+                mMouseTrackingPressedButton = -1;
+                if (button != -1) sendMouseEventCode(event, button, false);
+                return button;
+            }
+            default:
+                return mMouseTrackingPressedButton;
+        }
+    }
+
+    private static int getTerminalMouseButton(int buttonState) {
+        if ((buttonState & MotionEvent.BUTTON_TERTIARY) != 0)
+            return TerminalEmulator.MOUSE_MIDDLE_BUTTON;
+        if ((buttonState & MotionEvent.BUTTON_SECONDARY) != 0)
+            return TerminalEmulator.MOUSE_RIGHT_BUTTON;
+        return TerminalEmulator.MOUSE_LEFT_BUTTON;
     }
 
     @Override
@@ -792,6 +849,14 @@ public class TerminalView extends View {
      */
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
+        boolean handled = handleKeyDown(keyCode, event);
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            mKeysHandledOnKeyDown.put(keyCode, handled);
+        }
+        return handled;
+    }
+
+    private boolean handleKeyDown(int keyCode, KeyEvent event) {
         if (TERMINAL_VIEW_KEY_LOGGING_ENABLED)
             mClient.logInfo(LOG_TAG, "onKeyDown(keyCode=" + keyCode + ", isSystem()=" + event.isSystem() + ", event=" + event + ")");
         if (mEmulator == null) return true;
@@ -885,28 +950,15 @@ public class TerminalView extends View {
 
         if (mClient.onCodePoint(codePoint, controlDown, mTermSession)) return;
 
+        TerminalEmulator emulator = mTermSession.getEmulator();
+        String code = KeyHandler.getCodePointCode(codePoint, controlDown, altDown, emulator == null ? 0 : emulator.getKeyboardFlags());
+        if (code != null) {
+            mTermSession.write(code);
+            return;
+        }
+
         if (controlDown) {
-            if (codePoint >= 'a' && codePoint <= 'z') {
-                codePoint = codePoint - 'a' + 1;
-            } else if (codePoint >= 'A' && codePoint <= 'Z') {
-                codePoint = codePoint - 'A' + 1;
-            } else if (codePoint == ' ' || codePoint == '2') {
-                codePoint = 0;
-            } else if (codePoint == '[' || codePoint == '3') {
-                codePoint = 27; // ^[ (Esc)
-            } else if (codePoint == '\\' || codePoint == '4') {
-                codePoint = 28;
-            } else if (codePoint == ']' || codePoint == '5') {
-                codePoint = 29;
-            } else if (codePoint == '^' || codePoint == '6') {
-                codePoint = 30; // control-^
-            } else if (codePoint == '_' || codePoint == '7' || codePoint == '/') {
-                // "Ctrl-/ sends 0x1f which is equivalent of Ctrl-_ since the days of VT102"
-                // - http://apple.stackexchange.com/questions/24261/how-do-i-send-c-that-is-control-slash-to-the-terminal
-                codePoint = 31;
-            } else if (codePoint == '8') {
-                codePoint = 127; // DEL
-            }
+            codePoint = KeyHandler.getCodePointWithCtrl(codePoint);
         }
 
         if (codePoint > -1) {
@@ -943,7 +995,8 @@ public class TerminalView extends View {
             return true;
 
         TerminalEmulator term = mTermSession.getEmulator();
-        String code = KeyHandler.getCode(keyCode, keyMod, term.isCursorKeysApplicationMode(), term.isKeypadApplicationMode());
+        String code = KeyHandler.getCode(keyCode, keyMod, term.isCursorKeysApplicationMode(), term.isKeypadApplicationMode(),
+            term.getKeyboardFlags());
         if (code == null) return false;
         mTermSession.write(code);
         return true;
@@ -990,6 +1043,12 @@ public class TerminalView extends View {
             return true;
         } else if (event.isSystem()) {
             // Let system key events through.
+            return super.onKeyUp(keyCode, event);
+        }
+
+        boolean handledOnKeyDown = mKeysHandledOnKeyDown.get(keyCode, true);
+        mKeysHandledOnKeyDown.delete(keyCode);
+        if (!handledOnKeyDown) {
             return super.onKeyUp(keyCode, event);
         }
 
@@ -1050,7 +1109,7 @@ public class TerminalView extends View {
                 mTextSelectionCursorController.getSelectors(sel);
             }
 
-            mRenderer.render(mEmulator, canvas, mTopRow, mSubRowOffsetPx, sel[0], sel[1], sel[2], sel[3]);
+            mRenderer.render(mEmulator, canvas, mTopRow, mSubRowOffsetPx, sel[0], sel[1], sel[2], sel[3], mHighlighter);
 
             // render the text selection handles
             renderTextSelection();
@@ -1103,6 +1162,23 @@ public class TerminalView extends View {
 
     public float getSubRowOffsetPx() {
         return mSubRowOffsetPx;
+    }
+
+    public void setHighlighter(@Nullable TerminalHighlighter highlighter) {
+        mHighlighter = highlighter;
+        invalidate();
+    }
+
+    public void scrollRowIntoView(int row) {
+        if (mEmulator == null) return;
+        int rowsInHistory = mEmulator.getScreen().getActiveTranscriptRows();
+        row = Math.max(-rowsInHistory, Math.min(mEmulator.mRows - 1, row));
+        if (row < mTopRow) {
+            setTopRow(row);
+        } else if (row >= mTopRow + mEmulator.mRows) {
+            setTopRow(row - mEmulator.mRows + 1);
+        }
+        invalidate();
     }
 
     public void resetScroll() {
@@ -1455,6 +1531,29 @@ public class TerminalView extends View {
         } else {
             return null;
         }
+    }
+
+    private void selectWordAt(MotionEvent event) {
+        if (isSelectingText()) {
+            getTextSelectionCursorController().selectWord(event);
+        } else {
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            startTextSelectionMode(event);
+        }
+        if (isSelectingText()) {
+            mWordSelectionTapTime = event.getEventTime();
+            mWordSelectionTapX = event.getX();
+            mWordSelectionTapY = event.getY();
+        }
+    }
+
+    private boolean isTripleTap(MotionEvent event) {
+        if (mWordSelectionTapTime < 0) return false;
+        if (event.getEventTime() - mWordSelectionTapTime > 3L * ViewConfiguration.getDoubleTapTimeout()) return false;
+        float slop = ViewConfiguration.get(getContext()).getScaledDoubleTapSlop();
+        float dx = event.getX() - mWordSelectionTapX;
+        float dy = event.getY() - mWordSelectionTapY;
+        return dx * dx + dy * dy <= slop * slop;
     }
 
     public void startTextSelectionMode(MotionEvent event) {

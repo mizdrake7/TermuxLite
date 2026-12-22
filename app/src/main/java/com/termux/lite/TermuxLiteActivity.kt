@@ -21,9 +21,13 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
@@ -34,22 +38,40 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -72,6 +94,7 @@ class TermuxLiteActivity : ComponentActivity() {
     var attachedSession: TerminalSession? = null
     var appliedThemeId: String? = null
     private var lastBackHandledAt = 0L
+    private var pendingSelectSessionId = -1
 
     private var awaitingAllFiles = false
 
@@ -108,6 +131,10 @@ class TermuxLiteActivity : ComponentActivity() {
             svc.onExitRequested = {
                 if (!isFinishing) finishAndRemoveTask()
             }
+            if (pendingSelectSessionId != -1) {
+                svc.switchSession(pendingSelectSessionId)
+                pendingSelectSessionId = -1
+            }
             terminalView?.let { svc.attachView(it) }
         }
 
@@ -133,6 +160,7 @@ class TermuxLiteActivity : ComponentActivity() {
         val start = Intent(this, TermuxLiteService::class.java)
         startService(start)
         bindService(start, connection, Context.BIND_AUTO_CREATE)
+        handleSessionSelectIntent(intent)
 
         setContent {
             TermuxLiteApp(activity = this)
@@ -156,9 +184,22 @@ class TermuxLiteActivity : ComponentActivity() {
             return
         }
         startService(Intent(this, TermuxLiteService::class.java))
+        handleSessionSelectIntent(intent)
         terminalView?.let { service?.attachView(it) }
         if (StorageActionReceiver.wantsStorage(intent)) {
             requestStorageSetup()
+        }
+    }
+
+    private fun handleSessionSelectIntent(intent: Intent?) {
+        if (intent?.action != TermuxLiteService.ACTION_SELECT_SESSION) return
+        val targetId = intent.getIntExtra(TermuxLiteService.EXTRA_SESSION_ID, -1)
+        if (targetId == -1) return
+        val svc = service
+        if (svc != null) {
+            svc.switchSession(targetId)
+        } else {
+            pendingSelectSessionId = targetId
         }
     }
 
@@ -214,6 +255,10 @@ class TermuxLiteActivity : ComponentActivity() {
             AppState.settingsOpen = !AppState.settingsOpen
             return true
         }
+        if (AppState.searchOpen && event.keyCode == KeyEvent.KEYCODE_ESCAPE && event.action == KeyEvent.ACTION_UP) {
+            AppState.searchOpen = false
+            return true
+        }
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_UP) {
                 handleSystemBack()
@@ -241,6 +286,10 @@ class TermuxLiteActivity : ComponentActivity() {
         val now = android.os.SystemClock.uptimeMillis()
         if (now - lastBackHandledAt < 80) return
         lastBackHandledAt = now
+        if (AppState.searchOpen) {
+            AppState.searchOpen = false
+            return
+        }
         if (AppState.settingsOpen) {
             AppState.settingsOpen = false
             return
@@ -609,15 +658,46 @@ private class LiteViewClient(
     override fun shouldBackButtonBeMappedToEscape() = false
     override fun shouldEnforceCharBasedInput() = false
     override fun shouldUseCtrlSpaceWorkaround() = false
-    override fun isTerminalViewSelected() = !AppState.settingsOpen && !AppState.drawerOpen
+    override fun isTerminalViewSelected() =
+        !AppState.settingsOpen && !AppState.drawerOpen
     override fun copyModeChanged(copyMode: Boolean) {}
     override fun onKeyDown(keyCode: Int, e: KeyEvent, session: TerminalSession): Boolean {
         if (!session.isRunning && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER || keyCode == KeyEvent.KEYCODE_DPAD_CENTER)) {
             activity.service?.closeIfFinished(session)
             return true
         }
-        if (!AppState.settingsOpen && !AppState.drawerOpen && e.isCtrlPressed && e.isAltPressed && handleShortcut(keyCode, e)) {
-            return true
+        if (!AppState.settingsOpen && !AppState.drawerOpen) {
+            if (e.isCtrlPressed && e.isShiftPressed && !e.isAltPressed) {
+                when (keyCode) {
+                    KeyEvent.KEYCODE_F -> {
+                        AppState.searchOpen = !AppState.searchOpen
+                        return true
+                    }
+                    KeyEvent.KEYCODE_V -> {
+                        activity.pasteClipboard()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_C -> {
+                        if (tv.isSelectingText) {
+                            val selected = tv.selectedText
+                            if (!selected.isNullOrEmpty()) {
+                                session.onCopyTextToClipboard(selected)
+                            }
+                            tv.stopTextSelectionMode()
+                            return true
+                        }
+                    }
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        if (activity.service?.jumpToPrompt(true) == true) return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (activity.service?.jumpToPrompt(false) == true) return true
+                    }
+                }
+            }
+            if (e.isCtrlPressed && e.isAltPressed && handleShortcut(keyCode, e)) {
+                return true
+            }
         }
         // TerminalView maps BACK to ESC in onKeyPreIme when the flag above is
         // true. Keep swallowing BACK here too so a focused view never writes
@@ -681,6 +761,7 @@ fun TermuxLiteApp(
     val sessions = AppState.sessions
     val state = AppState.bootstrap
     val settingsOpen = AppState.settingsOpen
+    val searchOpen = AppState.searchOpen
     val extraKeys = AppState.extraKeys
     val ready = state is BootstrapState.Ready
 
@@ -764,9 +845,13 @@ fun TermuxLiteApp(
                         }
                     },
                     onSelect = { id -> activity.service?.switchSession(id) },
+                    onSearch = { AppState.searchOpen = !AppState.searchOpen },
                     onNew = { activity.service?.createSession() },
                     onSettings = { AppState.settingsOpen = !AppState.settingsOpen }
                 )
+                if (searchOpen && ready && !settingsOpen) {
+                    TerminalSearchBar(activity = activity, theme = theme)
+                }
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -813,6 +898,143 @@ fun TermuxLiteApp(
             }
         }
     }
+}
+
+@Composable
+private fun TerminalSearchBar(
+    activity: TermuxLiteActivity,
+    theme: TerminalTheme
+) {
+    var query by remember { mutableStateOf("") }
+    var matchCase by remember { mutableStateOf(false) }
+    var regex by remember { mutableStateOf(false) }
+    var activeIndex by remember { mutableIntStateOf(-1) }
+    val highlighter = remember { SearchHighlighter() }
+    val focusRequester = remember { FocusRequester() }
+    val tv = activity.terminalView
+    val session = activity.currentSession()
+    val emu = session?.emulator
+    val searchTick = AppState.searchTick
+
+    val result = remember(query, matchCase, regex, session, searchTick) {
+        if (emu == null || query.isEmpty()) SearchResult(emptyList())
+        else TerminalSearchEngine.searchBuffer(emu.screen, SearchQuery(query, matchCase, regex))
+    }
+
+    LaunchedEffect(result, theme.id) {
+        highlighter.activeBg = theme.accentColor.toArgb()
+        highlighter.activeFg = if (theme.isLight) 0xFFFFFFFF.toInt() else 0xFF111111.toInt()
+        highlighter.matchBg = theme.accentColor.copy(alpha = 0.35f).toArgb()
+        highlighter.matchFg = theme.fgColor.toArgb()
+        highlighter.matches = result.matches
+        if (result.matches.isEmpty()) {
+            activeIndex = -1
+        } else if (activeIndex !in result.matches.indices) {
+            activeIndex = result.matches.lastIndex
+        }
+        highlighter.activeIndex = activeIndex
+        tv?.setHighlighter(if (query.isEmpty()) null else highlighter)
+    }
+
+    fun jumpTo(idx: Int) {
+        if (result.matches.isEmpty() || tv == null || emu == null) return
+        val wrapped = Math.floorMod(idx, result.matches.size)
+        activeIndex = wrapped
+        highlighter.activeIndex = wrapped
+        val m = result.matches[wrapped]
+        val delta = (emu.screen.scrolledRowsCount - m.anchorScrolledRows).toInt()
+        tv.scrollRowIntoView(m.focusRow - delta)
+        (tv.parent as? TerminalScrollHost)?.syncScrollWithTerminal()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            highlighter.matches = emptyList()
+            activity.terminalView?.setHighlighter(null)
+            activity.terminalView?.requestFocus()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(theme.chromeColor)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        BasicTextField(
+            value = query,
+            onValueChange = { query = it },
+            singleLine = true,
+            textStyle = TextStyle(
+                color = theme.fgColor,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            ),
+            cursorBrush = SolidColor(theme.accentColor),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { jumpTo(activeIndex - 1) }),
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(4.dp))
+                .background(theme.keyColor)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .focusRequester(focusRequester),
+            decorationBox = { inner ->
+                if (query.isEmpty()) {
+                    Text(
+                        text = "Search terminal…",
+                        color = theme.fgColor.copy(alpha = 0.45f),
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                inner()
+            }
+        )
+        Text(
+            text = when {
+                result.error != null -> "err"
+                query.isEmpty() -> ""
+                result.matches.isEmpty() -> "0/0"
+                else -> "${activeIndex + 1}/${result.matches.size}${if (result.truncated) "+" else ""}"
+            },
+            color = if (result.error != null) theme.accentColor else theme.fgColor.copy(alpha = 0.7f),
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        SearchChip(theme, "Aa", matchCase) { matchCase = !matchCase }
+        SearchChip(theme, ".*", regex) { regex = !regex }
+        SearchChip(theme, "▲", false) { jumpTo(if (activeIndex < 0) result.matches.lastIndex else activeIndex - 1) }
+        SearchChip(theme, "▼", false) { jumpTo(if (activeIndex < 0) 0 else activeIndex + 1) }
+        SearchChip(theme, "×", false) { AppState.searchOpen = false }
+    }
+}
+
+@Composable
+private fun SearchChip(
+    theme: TerminalTheme,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Text(
+        text = label,
+        color = if (active) theme.accentColor else theme.fgColor,
+        fontSize = 11.sp,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (active) theme.keyActiveColor else theme.keyColor)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 4.dp)
+    )
 }
 
 @Composable

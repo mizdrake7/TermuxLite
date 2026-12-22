@@ -200,4 +200,37 @@ public class KeyHandlerTest extends TestCase {
         assertKeysEquals("\033[3~", KeyHandler.getCode(KeyEvent.KEYCODE_NUMPAD_DOT, 0, false, false));
 	}
 
+	public void testKittyKeyboardProtocolDisambiguate() {
+		int flags = KeyHandler.KEYBOARD_FLAG_DISAMBIGUATE;
+
+		// Modified Enter, Tab, Backspace, Esc:
+		assertKeysEquals("\033[27u", KeyHandler.getCode(KeyEvent.KEYCODE_ESCAPE, 0, false, false, flags));
+		assertKeysEquals("\033[27;5u", KeyHandler.getCode(KeyEvent.KEYCODE_ESCAPE, KeyHandler.KEYMOD_CTRL, false, false, flags));
+		assertKeysEquals("\r", KeyHandler.getCode(KeyEvent.KEYCODE_ENTER, 0, false, false, flags));
+		assertKeysEquals("\033[13;2u", KeyHandler.getCode(KeyEvent.KEYCODE_ENTER, KeyHandler.KEYMOD_SHIFT, false, false, flags));
+		assertKeysEquals("\033[13;5u", KeyHandler.getCode(KeyEvent.KEYCODE_ENTER, KeyHandler.KEYMOD_CTRL, false, false, flags));
+		assertKeysEquals("\011", KeyHandler.getCode(KeyEvent.KEYCODE_TAB, 0, false, false, flags));
+		assertKeysEquals("\033[Z", KeyHandler.getCode(KeyEvent.KEYCODE_TAB, KeyHandler.KEYMOD_SHIFT, false, false, flags));
+		assertKeysEquals("\033[9;5u", KeyHandler.getCode(KeyEvent.KEYCODE_TAB, KeyHandler.KEYMOD_CTRL, false, false, flags));
+		assertKeysEquals("\u007f", KeyHandler.getCode(KeyEvent.KEYCODE_DEL, 0, false, false, flags));
+		assertKeysEquals("\033[127;3u", KeyHandler.getCode(KeyEvent.KEYCODE_DEL, KeyHandler.KEYMOD_ALT, false, false, flags));
+
+		// Unmodified arrows/home/end use CSI [A..H..F without SS3 even when cursorApp is true:
+		assertKeysEquals("\033[A", KeyHandler.getCode(KeyEvent.KEYCODE_DPAD_UP, 0, true, false, flags));
+		assertKeysEquals("\033[H", KeyHandler.getCode(KeyEvent.KEYCODE_MOVE_HOME, 0, true, false, flags));
+		assertKeysEquals("\033[P", KeyHandler.getCode(KeyEvent.KEYCODE_F1, 0, false, false, flags));
+		assertKeysEquals("\033[13;2~", KeyHandler.getCode(KeyEvent.KEYCODE_F3, KeyHandler.KEYMOD_SHIFT, false, false, flags));
+
+		// Legacy text keys with Ctrl/Alt use CSI key;modifier u:
+		assertKeysEquals("\033[47;5u", KeyHandler.getCodePointCode('/', true, false, flags));
+		assertKeysEquals("\033[97;6u", KeyHandler.getCodePointCode('A', true, false, flags));
+		assertKeysEquals("\033[120;3u", KeyHandler.getCodePointCode('x', false, true, flags));
+		assertNull(KeyHandler.getCodePointCode('x', false, false, flags));
+		assertNull(KeyHandler.getCodePointCode('x', true, false, 0));
+
+		assertEquals(31, KeyHandler.getCodePointWithCtrl('/'));
+		assertEquals(0, KeyHandler.getCodePointWithCtrl('@'));
+		assertEquals(127, KeyHandler.getCodePointWithCtrl('?'));
+	}
+
 }

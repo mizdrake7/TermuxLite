@@ -35,6 +35,7 @@ public class TextSelectionCursorController implements CursorController {
     public final int ACTION_PASTE = 2;
     public final int ACTION_MORE = 3;
     public final int ACTION_COPY_SINGLE_LINE = 4;
+    public final int ACTION_SELECT_ALL = 5;
 
     public TextSelectionCursorController(TerminalView terminalView) {
         this.terminalView = terminalView;
@@ -92,6 +93,68 @@ public class TextSelectionCursorController implements CursorController {
         }
     }
 
+    /** Select the word at {@code event} while text selection mode is active. */
+    public void selectWord(MotionEvent event) {
+        setInitialTextSelectionPosition(event);
+        onSelectionChanged();
+    }
+
+    /** Select the entire logical (wrapped) line at external row {@code row}. */
+    public void selectLine(int row) {
+        TerminalBuffer screen = terminalView.mEmulator.getScreen();
+        int firstRow = -screen.getActiveTranscriptRows();
+        int lastRow = terminalView.mEmulator.mRows - 1;
+        row = Math.max(firstRow, Math.min(lastRow, row));
+
+        int y1 = row, y2 = row;
+        while (y1 > firstRow && screen.getLineWrap(y1 - 1)) y1--;
+        while (y2 < lastRow && screen.getLineWrap(y2)) y2++;
+
+        int maxCol = Math.max(0, terminalView.mEmulator.mColumns - 1);
+        mSelX1 = 0;
+        mSelY1 = y1;
+        mSelY2 = y2;
+        mSelX2 = screen.getLineWrap(y2) ? maxCol :
+            Math.min(maxCol, Math.max(0, getDisplayWidth(screen.getSelectedText(0, y2, maxCol, y2)) - 1));
+        onSelectionChanged();
+    }
+
+    /** Select all text from transcript top down to the last non-blank row at or below cursor. */
+    public void selectAll() {
+        TerminalBuffer screen = terminalView.mEmulator.getScreen();
+        int columns = terminalView.mEmulator.mColumns;
+        int lastRow = terminalView.mEmulator.mRows - 1;
+        int cursorRow = Math.max(0, terminalView.mEmulator.getCursorRow());
+        while (lastRow > cursorRow && screen.getSelectedText(0, lastRow, columns - 1, lastRow).trim().isEmpty()) {
+            lastRow--;
+        }
+        mSelX1 = 0;
+        mSelY1 = -screen.getActiveTranscriptRows();
+        mSelX2 = Math.max(0, columns - 1);
+        mSelY2 = lastRow;
+        onSelectionChanged();
+    }
+
+    private static int getDisplayWidth(String text) {
+        int width = 0;
+        for (int i = 0; i < text.length(); ) {
+            int codePoint = text.codePointAt(i);
+            width += Math.max(0, WcWidth.width(codePoint));
+            i += Character.charCount(codePoint);
+        }
+        return width;
+    }
+
+    private void onSelectionChanged() {
+        mStartHandle.positionAtCursor(mSelX1, mSelY1, true);
+        mEndHandle.positionAtCursor(mSelX2 + 1, mSelY2, true);
+        if (mActionMode != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) mActionMode.invalidateContentRect();
+            mActionMode.invalidate();
+        }
+        terminalView.invalidate();
+    }
+
     public void setInitialTextSelectionPosition(MotionEvent event) {
         int[] columnAndRow = terminalView.getColumnAndRow(event, true);
         TerminalBuffer screen = terminalView.mEmulator.getScreen();
@@ -122,6 +185,7 @@ public class TextSelectionCursorController implements CursorController {
                 menu.add(Menu.NONE, ACTION_COPY, Menu.NONE, R.string.copy_text).setShowAsAction(show);
                 menu.add(Menu.NONE, ACTION_PASTE, Menu.NONE, R.string.paste_text).setEnabled(clipboard != null && clipboard.hasPrimaryClip()).setShowAsAction(show);
                 menu.add(Menu.NONE, ACTION_COPY_SINGLE_LINE, Menu.NONE, R.string.copy_single_line).setShowAsAction(show);
+                menu.add(Menu.NONE, ACTION_SELECT_ALL, Menu.NONE, R.string.select_all_text).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
                 return true;
             }
 
@@ -153,6 +217,9 @@ public class TextSelectionCursorController implements CursorController {
                     case ACTION_PASTE:
                         terminalView.stopTextSelectionMode();
                         terminalView.mTermSession.onPasteTextFromClipboard();
+                        break;
+                    case ACTION_SELECT_ALL:
+                        selectAll();
                         break;
                     case ACTION_MORE:
                         // We first store the selected text in case TerminalViewClient needs the

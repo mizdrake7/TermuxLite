@@ -83,6 +83,10 @@ class TermuxLiteService : Service() {
                     ensureBootstrapThenSession()
                 }
             }
+            ACTION_SELECT_SESSION -> {
+                val targetId = intent.getIntExtra(EXTRA_SESSION_ID, -1)
+                if (targetId != -1) switchSession(targetId)
+            }
             ACTION_CYCLE -> cycleSession()
             ACTION_WAKE_LOCK, ACTION_TERMUX_WAKE_LOCK -> acquireWakeLock()
             ACTION_WAKE_UNLOCK, ACTION_TERMUX_WAKE_UNLOCK -> releaseWakeLock()
@@ -113,13 +117,18 @@ class TermuxLiteService : Service() {
         if (stopping) return
         val current = session
         if (current != null) {
+            val previous = tv.mTermSession
+            if (previous !== current) {
+                previous?.emulator?.onFocusChanged(false)
+            }
             current.updateTerminalSessionClient(SessionClient())
-            if (tv.mTermSession !== current) {
+            if (previous !== current) {
                 tv.attachSession(current)
                 TermThemes.apply(current, tv)
             }
             tv.onScreenUpdated()
             (tv.parent as? TerminalScrollHost)?.syncScrollWithTerminal()
+            current.emulator?.onFocusChanged(tv.hasWindowFocus() && tv.isFocusable)
         } else if (AppState.bootstrap is BootstrapState.Ready) {
             createSession()
         }
@@ -325,6 +334,23 @@ class TermuxLiteService : Service() {
         terminalView?.onScreenUpdated()
     }
 
+    fun jumpToPrompt(previous: Boolean): Boolean {
+        val tv = terminalView ?: return false
+        val current = session ?: return false
+        val emulator = current.emulator ?: return false
+        if (emulator.isAlternateBufferActive) return false
+        val anchorRow = tv.topRow
+        val target = if (previous) {
+            PromptNavigator.findPreviousPromptRow(emulator.screen, anchorRow)
+        } else {
+            PromptNavigator.findNextPromptRow(emulator.screen, anchorRow)
+        } ?: return false
+        tv.topRow = target
+        tv.invalidate()
+        (tv.parent as? TerminalScrollHost)?.syncScrollWithTerminal()
+        return true
+    }
+
     private fun currentHolder(): SessionHolder? = holders.find { it.id == currentId }
 
     private fun addSessionInternal(cwd: String = Paths.GUEST_HOME): SessionHolder {
@@ -366,11 +392,17 @@ class TermuxLiteService : Service() {
 
     private fun attachCurrent() {
         val tv = terminalView ?: return
+        val previous = tv.mTermSession
         val current = session ?: return
+        if (previous !== current) {
+            previous?.emulator?.onFocusChanged(false)
+        }
         current.updateTerminalSessionClient(SessionClient())
         tv.attachSession(current)
         TermThemes.apply(current, tv)
         tv.onScreenUpdated()
+        (tv.parent as? TerminalScrollHost)?.syncScrollWithTerminal()
+        current.emulator?.onFocusChanged(tv.hasWindowFocus() && tv.isFocusable)
     }
 
     private fun sessionLabel(holder: SessionHolder): String {
@@ -477,6 +509,7 @@ class TermuxLiteService : Service() {
     private inner class SessionClient : TerminalSessionClient {
         override fun onTextChanged(changedSession: TerminalSession) {
             if (changedSession !== session) return
+            if (AppState.searchOpen) AppState.searchTick++
             val tv = terminalView ?: return
             tv.onScreenUpdated()
             (tv.parent as? TerminalScrollHost)?.syncScrollWithTerminal()
@@ -518,6 +551,52 @@ class TermuxLiteService : Service() {
             lastBellAtMs = now
             terminalView?.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         }
+
+        override fun onTerminalNotification(session: TerminalSession, title: String?, body: String) {
+            if (stopping) return
+            // Notify only when the session is not actively visible to the user.
+            if (terminalView != null && session === this@TermuxLiteService.session) return
+            main.post {
+                if (stopping) return@post
+                val holder = holders.find { it.session === session } ?: return@post
+                val now = SystemClock.uptimeMillis()
+                if (now - holder.lastAlertAtMs < 1000L) return@post
+                holder.lastAlertAtMs = now
+
+                val cleanTitle = sanitizeNotificationText(title, 100)
+                    .ifEmpty { sessionLabel(holder) }
+                val cleanBody = sanitizeNotificationText(body, 500)
+                    .ifEmpty { "Terminal alert" }
+
+                val openIntent = Intent(this@TermuxLiteService, TermuxLiteActivity::class.java)
+                    .setAction(ACTION_SELECT_SESSION)
+                    .putExtra(EXTRA_SESSION_ID, holder.id)
+                    .setFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                val pi = PendingIntent.getActivity(
+                    this@TermuxLiteService,
+                    ALERT_NOTIF_BASE + holder.id,
+                    openIntent,
+                    pendingFlags()
+                )
+                val notif = Notification.Builder(this@TermuxLiteService, ALERT_CHANNEL_ID)
+                    .setContentTitle(cleanTitle)
+                    .setContentText(cleanBody)
+                    .setStyle(Notification.BigTextStyle().bigText(cleanBody))
+                    .setSmallIcon(android.R.drawable.stat_notify_more)
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .build()
+                try {
+                    getSystemService(NotificationManager::class.java)
+                        ?.notify(ALERT_NOTIF_BASE + holder.id, notif)
+                } catch (_: SecurityException) {
+                }
+            }
+        }
         override fun onColorsChanged(changedSession: TerminalSession) {
             val view = if (changedSession === session) terminalView else null
             TermThemes.lock(changedSession, view)
@@ -550,6 +629,13 @@ class TermuxLiteService : Service() {
         )
         ch.setShowBadge(false)
         nm.createNotificationChannel(ch)
+
+        val alertCh = NotificationChannel(
+            ALERT_CHANNEL_ID,
+            "Terminal alerts",
+            NotificationManager.IMPORTANCE_DEFAULT
+        )
+        nm.createNotificationChannel(alertCh)
     }
 
     private fun buildNotification(runningCount: Int = holders.count { it.session.isRunning }): Notification {
@@ -611,12 +697,15 @@ class TermuxLiteService : Service() {
     private class SessionHolder(
         val id: Int,
         val session: TerminalSession,
-        var customName: String? = null
+        var customName: String? = null,
+        var lastAlertAtMs: Long = 0L
     )
 
     companion object {
         const val ACTION_STOP = "com.termux.lite.STOP"
         const val ACTION_NEW = "com.termux.lite.NEW_SESSION"
+        const val ACTION_SELECT_SESSION = "com.termux.lite.SELECT_SESSION"
+        const val EXTRA_SESSION_ID = "session_id"
         const val ACTION_CYCLE = "com.termux.lite.CYCLE_SESSION"
         const val ACTION_WAKE_LOCK = "com.termux.lite.WAKE_LOCK"
         const val ACTION_WAKE_UNLOCK = "com.termux.lite.WAKE_UNLOCK"
@@ -624,8 +713,35 @@ class TermuxLiteService : Service() {
         const val ACTION_TERMUX_WAKE_LOCK = "com.termux.service_wake_lock"
         const val ACTION_TERMUX_WAKE_UNLOCK = "com.termux.service_wake_unlock"
         const val CHANNEL_ID = "termuxlite-session"
+        const val ALERT_CHANNEL_ID = "termuxlite-alerts"
         const val NOTIF_ID = 1
+        const val ALERT_NOTIF_BASE = 1000
         const val TRANSCRIPT_ROWS = 5000
+        private val ANSI_CSI_REGEX = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
+
+        /** Strips ANSI CSI sequences / control chars and limits length for safe alert text. */
+        fun sanitizeNotificationText(raw: String?, maxLength: Int): String {
+            if (raw.isNullOrEmpty() || maxLength <= 0) return ""
+            val cleaned = raw.replace(ANSI_CSI_REGEX, "")
+            val sb = StringBuilder(minOf(cleaned.length, maxLength))
+            var prevSpace = false
+            for (ch in cleaned) {
+                val code = ch.code
+                if (code == 0x1B || code in 0x00..0x1F || code in 0x7F..0x9F) {
+                    if (ch == '\n' || ch == '\r' || ch == '\t') {
+                        if (!prevSpace && sb.isNotEmpty()) {
+                            sb.append(' ')
+                            prevSpace = true
+                        }
+                    }
+                    continue
+                }
+                sb.append(ch)
+                prevSpace = ch == ' '
+                if (sb.length >= maxLength) break
+            }
+            return sb.toString().trim()
+        }
     }
 }
 

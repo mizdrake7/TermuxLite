@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -373,6 +374,7 @@ fun TopBar(
     canCreate: Boolean,
     onMenu: () -> Unit,
     onSelect: (Int) -> Unit,
+    onSearch: () -> Unit,
     onNew: () -> Unit,
     onSettings: () -> Unit
 ) {
@@ -417,6 +419,12 @@ fun TopBar(
                 modifier = Modifier.padding(start = 6.dp, end = 4.dp)
             )
         }
+        TopBarIconButton(
+            theme = theme,
+            icon = Icons.Filled.Search,
+            contentDescription = "Search terminal",
+            onClick = onSearch
+        )
         TopBarIconButton(
             theme = theme,
             icon = Icons.Filled.Add,

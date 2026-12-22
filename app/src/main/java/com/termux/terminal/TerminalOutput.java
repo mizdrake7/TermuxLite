@@ -29,4 +29,8 @@ public abstract class TerminalOutput {
 
     public abstract void onColorsChanged();
 
+    /** Notify the client that a program requested an Android notification via OSC 9 or OSC 777;notify. */
+    public void onTerminalNotification(String title, String body) {
+    }
+
 }
